@@ -142,7 +142,7 @@ struct ProviderSectionView: View {
             } else {
                 Text("No data yet")
                     .font(.callout)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
         }
         .opacity(stale && snapshot != nil ? 0.65 : 1)

@@ -6,6 +6,12 @@ import SwiftUI
 struct PopoverView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var backgroundOpacity: Double {
+        (reduceTransparency || colorSchemeContrast == .increased) ? 1.0 : 0.78
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -70,7 +76,7 @@ struct PopoverView: View {
         }
         .padding(14)
         .frame(width: 360)
-        .background(Color(.windowBackgroundColor).opacity(0.78).ignoresSafeArea())
+        .background(Color(.windowBackgroundColor).opacity(backgroundOpacity).ignoresSafeArea())
         .onAppear {
             // Opening the popover always fetches fresh data.
             Task { await appState.refresh() }

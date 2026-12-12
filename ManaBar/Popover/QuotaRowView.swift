@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// One quota line: label over reset countdown at left, mana bar in the
-/// middle, bold percentage at right. Bar and percentage share the semantic
-/// quota color (mana blue → orange >80% → red >95%).
+/// middle, bold percentage at right. The bar uses mana blue → orange >80% →
+/// red >95%; the percentage uses neutral primary in the normal range and
+/// shares the orange/red warning hues above 80% / 95%.
 struct QuotaRowView: View {
     let metric: QuotaMetric
     let showRemaining: Bool
