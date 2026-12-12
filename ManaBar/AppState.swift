@@ -17,6 +17,8 @@ final class AppState {
     private(set) var isRefreshing = false
 
     private var cadenceTask: Task<Void, Never>?
+    private var pendingSettingsApply = false
+    private var antigravityRetryTask: Task<Void, Never>?
 
     func startCadence() {
         guard cadenceTask == nil else { return }
@@ -37,44 +39,84 @@ final class AppState {
         startCadence()
     }
 
-    func refresh() async {
-        guard !isRefreshing else { return }
+    func refresh(trigger: RefreshTrigger = .automatic) async {
+        if isRefreshing {
+            if trigger == .settingsApply {
+                pendingSettingsApply = true
+            }
+            return
+        }
         isRefreshing = true
         defer {
             isRefreshing = false
             lastRefresh = Date()
         }
 
-        let enabled = settings.enabledProviders
-        let providers: [any UsageProvider] = [
-            KimiProvider(), ClaudeCodeProvider(), CodexProvider(), DevinProvider(),
-            DeepSeekProvider(),
-        ].filter { enabled.contains($0.id) }
+        var currentTrigger: RefreshTrigger? = trigger
+        while let activeTrigger = currentTrigger {
+            pendingSettingsApply = false
+            if activeTrigger == .settingsApply {
+                antigravityRetryTask?.cancel()
+                antigravityRetryTask = nil
+            }
 
-        await withTaskGroup(of: (ProviderID, ProviderSnapshot?, String?).self) { group in
-            for provider in providers {
-                group.addTask {
-                    do {
-                        let snapshot = try await provider.fetchUsage()
-                        return (provider.id, snapshot, nil)
-                    } catch {
-                        let message = (error as? ProviderFailure)?.userMessage
-                            ?? "\(provider.id.displayName) could not be refreshed."
-                        return (provider.id, nil, message)
+            let enabled = settings.enabledProviders
+            let providers: [any UsageProvider]
+            if activeTrigger == .settingsApply {
+                providers = enabled.contains(.antigravity) ? [AntigravityProvider()] : []
+            } else {
+                providers = [
+                    KimiProvider(), ClaudeCodeProvider(), CodexProvider(), AntigravityProvider(),
+                    DevinProvider(), DeepSeekProvider(),
+                ].filter { enabled.contains($0.id) }
+            }
+
+            await withTaskGroup(of: (ProviderID, ProviderSnapshot?, String?).self) { group in
+                for provider in providers {
+                    group.addTask {
+                        do {
+                            let snapshot = try await provider.fetchUsage(trigger: activeTrigger)
+                            return (provider.id, snapshot, nil)
+                        } catch is CancellationError {
+                            // Cancellation is not a refresh failure — keep prior state intact.
+                            return (provider.id, nil, nil)
+                        } catch {
+                            let message = (error as? ProviderFailure)?.userMessage
+                                ?? "\(provider.id.displayName) could not be refreshed."
+                            return (provider.id, nil, message)
+                        }
+                    }
+                }
+                for await (id, snapshot, failure) in group {
+                    if let snapshot {
+                        snapshots[id] = snapshot
+                        failures[id] = nil
+                        logger.info("\(id.rawValue): ok, \(snapshot.metrics.count) metrics")
+                    } else if let failure {
+                        failures[id] = failure
+                        // Failure messages are provider-sanitized; never log raw errors (may contain credentials).
+                        logger.error("\(id.rawValue): \(failure, privacy: .public)")
                     }
                 }
             }
-            for await (id, snapshot, failure) in group {
-                if let snapshot {
-                    snapshots[id] = snapshot
-                    failures[id] = nil
-                    logger.info("\(id.rawValue): ok, \(snapshot.metrics.count) metrics")
-                } else {
-                    failures[id] = failure
-                    // Failure messages are provider-sanitized; never log raw errors (may contain credentials).
-                    logger.error("\(id.rawValue): \(failure ?? "unknown", privacy: .public)")
+
+            // If Settings Apply was deferred by the 60s hard floor after a
+            // recent subprocess, schedule one follow-up probe right when the
+            // floor expires so the new config takes effect automatically.
+            if activeTrigger == .settingsApply,
+               !pendingSettingsApply,
+               settings.enabledProviders.contains(.antigravity),
+               let delay = await AntigravityUsageService.shared.pendingConfigVerificationDelay() {
+                antigravityRetryTask?.cancel()
+                antigravityRetryTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(delay + 1))
+                    guard !Task.isCancelled, let self,
+                          self.settings.enabledProviders.contains(.antigravity) else { return }
+                    await self.refresh(trigger: .settingsApply)
                 }
             }
+
+            currentTrigger = pendingSettingsApply ? .settingsApply : nil
         }
     }
 
@@ -103,20 +145,21 @@ final class AppState {
     /// and weekly windows independently — a missing window stays nil so its
     /// track position never shifts and it never counts toward the alert.
     var menuBarBars: [MenuBarBar] {
-        let display = settings.menuBarDisplay(for: settings.primaryProvider)
-        let snapshot = snapshots[settings.primaryProvider]
+        let provider = settings.primaryProvider
+        let display = settings.menuBarDisplay(for: provider)
+        let metrics = filteredMetrics(for: provider, in: snapshots[provider]?.metrics ?? [])
         switch display {
         case .session, .weekly:
             let wanted: MetricKind = display == .session ? .session : .weekly
-            let metric = snapshot?.metrics.first(where: { $0.kind == wanted })
-                ?? snapshot?.metrics.first
+            let metric = selectMetric(for: provider, kind: wanted, in: metrics)
+                ?? fallbackMetric(for: provider, in: metrics)
             return [MenuBarBar(kind: metric?.kind ?? wanted, metric: metric)]
         case .dual:
             return [
                 MenuBarBar(kind: .session,
-                           metric: snapshot?.metrics.first(where: { $0.kind == .session })),
+                           metric: selectMetric(for: provider, kind: .session, in: metrics)),
                 MenuBarBar(kind: .weekly,
-                           metric: snapshot?.metrics.first(where: { $0.kind == .weekly })),
+                           metric: selectMetric(for: provider, kind: .weekly, in: metrics)),
             ]
         }
     }
@@ -131,15 +174,58 @@ final class AppState {
             .filter(\.showsInMenuBar)
             .filter { settings.enabledProviders.contains($0) }
             .map { provider in
-                let metrics = snapshots[provider]?.metrics ?? []
+                let metrics = filteredMetrics(for: provider, in: snapshots[provider]?.metrics ?? [])
                 let metric = switch settings.menuBarDisplay(for: provider) {
-                case .session: metrics.first { $0.kind == .session } ?? metrics.first
-                case .weekly: metrics.first { $0.kind == .weekly } ?? metrics.first
-                case .dual: metrics.filter { $0.kind != nil }
-                        .max { $0.usedRatio < $1.usedRatio } ?? metrics.first
+                case .session:
+                    selectMetric(for: provider, kind: .session, in: metrics)
+                        ?? fallbackMetric(for: provider, in: metrics)
+                case .weekly:
+                    selectMetric(for: provider, kind: .weekly, in: metrics)
+                        ?? fallbackMetric(for: provider, in: metrics)
+                case .dual:
+                    metrics.filter { $0.kind != nil }
+                        .max { $0.usedRatio < $1.usedRatio }
+                        ?? fallbackMetric(for: provider, in: metrics)
                 }
                 return (provider, metric)
             }
+    }
+
+    /// Restricts Antigravity metrics to the user's pinned model group before
+    /// selecting a window, so a missing group renders an empty slot instead of
+    /// silently displaying another group's quota.
+    private func filteredMetrics(for provider: ProviderID,
+                                 in metrics: [QuotaMetric]) -> [QuotaMetric] {
+        guard provider == .antigravity else { return metrics }
+        switch settings.antigravityMenuBarGroup {
+        case .mostUsed:
+            return metrics
+        case .gemini:
+            return metrics.filter { $0.group == AntigravityUsageParser.geminiGroupID }
+        case .claudeGPT:
+            return metrics.filter { $0.group == AntigravityUsageParser.claudeGPTGroupID }
+        }
+    }
+
+    /// Selects the representative metric for a given window from already-filtered metrics.
+    private func selectMetric(for provider: ProviderID, kind: MetricKind,
+                              in metrics: [QuotaMetric]) -> QuotaMetric? {
+        let matching = metrics.filter { $0.kind == kind }
+        guard provider == .antigravity, matching.count > 1 else {
+            return matching.first
+        }
+        return matching.max { $0.usedRatio < $1.usedRatio }
+    }
+
+    /// Fallback when the configured single window is absent. For Antigravity in
+    /// `Most used` mode, pick the fullest remaining metric instead of defaulting
+    /// to Gemini first.
+    private func fallbackMetric(for provider: ProviderID,
+                                in metrics: [QuotaMetric]) -> QuotaMetric? {
+        if provider == .antigravity, settings.antigravityMenuBarGroup == .mostUsed {
+            return metrics.max { $0.usedRatio < $1.usedRatio }
+        }
+        return metrics.first
     }
 
     func isStale(_ provider: ProviderID) -> Bool {

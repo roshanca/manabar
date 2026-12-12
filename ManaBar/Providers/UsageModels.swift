@@ -4,6 +4,7 @@ enum ProviderID: String, CaseIterable, Codable, Sendable, Identifiable {
     case kimi
     case claudeCode
     case codex
+    case antigravity
     case devin
     case deepseek
 
@@ -14,6 +15,7 @@ enum ProviderID: String, CaseIterable, Codable, Sendable, Identifiable {
         case .kimi: "Kimi Coding Plan"
         case .claudeCode: "Claude Code"
         case .codex: "Codex"
+        case .antigravity: "Antigravity"
         case .devin: "Devin"
         case .deepseek: "DeepSeek"
         }
@@ -24,6 +26,7 @@ enum ProviderID: String, CaseIterable, Codable, Sendable, Identifiable {
         case .kimi: "ProviderKimi"
         case .claudeCode: "ProviderClaude"
         case .codex: "ProviderCodex"
+        case .antigravity: "ProviderAntigravity"
         case .devin: "ProviderDevin"
         case .deepseek: "ProviderDeepSeek"
         }
@@ -69,15 +72,19 @@ struct QuotaMetric: Sendable, Identifiable {
     /// Providers must pass it explicitly — pace math never assumes a calendar
     /// day/week. nil means no pace tick or projection.
     let windowSeconds: TimeInterval?
+    /// Optional provider-specific model group identifier (e.g. Antigravity
+    /// "gemini" vs "claudeGPT") so menu-bar filtering never guesses from IDs.
+    let group: String?
 
     init(id: String, kind: MetricKind?, title: String, usedRatio: Double,
-         resetDate: Date?, windowSeconds: TimeInterval?) {
+         resetDate: Date?, windowSeconds: TimeInterval?, group: String? = nil) {
         self.id = id
         self.kind = kind
         self.title = title
         self.usedRatio = usedRatio
         self.resetDate = resetDate
         self.windowSeconds = windowSeconds
+        self.group = group
     }
 }
 

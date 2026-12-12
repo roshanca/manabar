@@ -44,7 +44,7 @@ struct PopoverView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    Task { await appState.refresh() }
+                    Task { await appState.refresh(trigger: .manual) }
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }

@@ -4,6 +4,11 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppState.self) private var appState
     @State private var devinCredentialSource = "Detecting…"
+    @State private var antigravityCLISource = "Detecting…"
+    @State private var antigravityCLIPath = ""
+    @State private var antigravityProxyURL = ""
+    @State private var antigravityProxyError: String?
+    @State private var antigravityPACOnly = false
     @State private var kimiWebToken = ""
     @State private var deepseekAPIKey = ""
 
@@ -120,6 +125,74 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("Antigravity") {
+                    LabeledContent("CLI", value: antigravityCLISource)
+                    Picker("Auto-check cooldown", selection: antigravityCooldownBinding) {
+                        ForEach(AppSettings.AntigravityCooldown.allCases) { cooldown in
+                            Text(cooldown.label).tag(cooldown)
+                        }
+                    }
+                    Picker("Menu bar group", selection: antigravityGroupBinding) {
+                        ForEach(AppSettings.AntigravityMenuBarGroup.allCases) { group in
+                            Text(group.label).tag(group)
+                        }
+                    }
+                    TextField("CLI path (optional)", text: $antigravityCLIPath,
+                              prompt: Text("/opt/homebrew/bin/agy"))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Proxy URL (optional)", text: $antigravityProxyURL,
+                              prompt: Text("http://127.0.0.1:7890"))
+                        .textFieldStyle(.roundedBorder)
+                    if let proxyError = antigravityProxyError {
+                        Text(proxyError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    } else if antigravityPACOnly && settings.antigravityProxyURL.isEmpty {
+                        Text("PAC system proxy detected — enter a static Proxy URL above if `agy` needs a proxy.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    HStack {
+                        Button("Apply") {
+                            let trimmedPath = antigravityCLIPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmedProxy = antigravityProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let error = AntigravityProvider.validateProxyURL(trimmedProxy) {
+                                antigravityProxyError = error
+                                return
+                            }
+                            antigravityProxyError = nil
+                            let changed = trimmedPath != settings.antigravityCLIPath
+                                || trimmedProxy != settings.antigravityProxyURL
+                            settings.antigravityCLIPath = trimmedPath
+                            settings.antigravityProxyURL = trimmedProxy
+                            antigravityCLIPath = trimmedPath
+                            antigravityProxyURL = trimmedProxy
+                            Task {
+                                let (detected, pacOnly) = await Task.detached {
+                                    let path = AntigravityProvider.discoverCLIPath(customPath: trimmedPath) ?? "Not found"
+                                    return (path, AntigravityCLI.isPACOnlySystemProxy())
+                                }.value
+                                guard trimmedPath == settings.antigravityCLIPath,
+                                      trimmedProxy == settings.antigravityProxyURL else { return }
+                                antigravityCLISource = detected
+                                antigravityPACOnly = pacOnly
+                                if changed {
+                                    await AntigravityUsageService.shared.invalidateForConfigChange()
+                                    if settings.enabledProviders.contains(.antigravity) {
+                                        await appState.refresh(trigger: .settingsApply)
+                                    }
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                    Text("Uses `agy usage --json` only (never runs prompt mode and never reads OAuth tokens). "
+                         + "Inherits static macOS HTTP/HTTPS/SOCKS system proxies when Proxy URL is empty; "
+                         + "Apply and Refresh share a 60s minimum cooldown.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("Devin") {
                     LabeledContent("Credential", value: devinCredentialSource)
                     Text("Detected automatically from the Devin Desktop sign-in "
@@ -132,10 +205,18 @@ struct SettingsView: View {
         }
         .frame(width: 460, height: 640)
         .task {
-            let source = await Task.detached {
-                (try? DevinProvider.discoverCredentials())?.sourceLabel ?? "Not detected"
+            antigravityCLIPath = settings.antigravityCLIPath
+            antigravityProxyURL = settings.antigravityProxyURL
+            let customPath = settings.antigravityCLIPath
+            let (devinSource, agySource, pacOnly) = await Task.detached {
+                let devin = (try? DevinProvider.discoverCredentials())?.sourceLabel ?? "Not detected"
+                let agy = AntigravityProvider.discoverCLIPath(customPath: customPath) ?? "Not found"
+                let pac = AntigravityCLI.isPACOnlySystemProxy()
+                return (devin, agy, pac)
             }.value
-            devinCredentialSource = source
+            devinCredentialSource = devinSource
+            antigravityCLISource = agySource
+            antigravityPACOnly = pacOnly
         }
     }
 
@@ -207,5 +288,17 @@ struct SettingsView: View {
         Binding(
             get: { settings.lowBalanceThreshold },
             set: { settings.lowBalanceThreshold = $0 })
+    }
+
+    private var antigravityCooldownBinding: Binding<AppSettings.AntigravityCooldown> {
+        Binding(
+            get: { settings.antigravityCooldown },
+            set: { settings.antigravityCooldown = $0 })
+    }
+
+    private var antigravityGroupBinding: Binding<AppSettings.AntigravityMenuBarGroup> {
+        Binding(
+            get: { settings.antigravityMenuBarGroup },
+            set: { settings.antigravityMenuBarGroup = $0 })
     }
 }

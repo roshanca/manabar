@@ -17,12 +17,24 @@ enum ProviderFailure: Error, Sendable {
     }
 }
 
+/// Distinguishes background cadence / popover-open refreshes from an explicit
+/// user click on Refresh or applying changed provider settings.
+enum RefreshTrigger: Sendable {
+    case automatic
+    case manual
+    case settingsApply
+}
+
 protocol UsageProvider: Sendable {
     var id: ProviderID { get }
     func fetchUsage() async throws -> ProviderSnapshot
+    func fetchUsage(trigger: RefreshTrigger) async throws -> ProviderSnapshot
 }
 
 extension UsageProvider {
+    func fetchUsage(trigger: RefreshTrigger) async throws -> ProviderSnapshot {
+        try await fetchUsage()
+    }
     /// Maps low-level errors into ProviderFailure.
     func mapError(_ error: Error, provider name: String) -> ProviderFailure {
         if let failure = error as? ProviderFailure { return failure }

@@ -67,6 +67,45 @@ final class AppSettings {
         }
     }
 
+    /// Minimum interval between automatic `agy usage --json` invocations.
+    /// Deliberately conservative: Antigravity checks spawn a local CLI process.
+    enum AntigravityCooldown: Int, CaseIterable, Identifiable, Sendable {
+        case fifteenMinutes = 900
+        case thirtyMinutes = 1800
+        case oneHour = 3600
+        case manualOnly = 0
+
+        var id: Int { rawValue }
+        var seconds: TimeInterval { TimeInterval(rawValue) }
+
+        var label: String {
+            switch self {
+            case .fifteenMinutes: "Every 15 minutes"
+            case .thirtyMinutes: "Every 30 minutes"
+            case .oneHour: "Every hour"
+            case .manualOnly: "Manual refresh only"
+            }
+        }
+    }
+
+    /// Which Antigravity model group drives the menu-bar gauge when multiple
+    /// groups (Gemini, Claude & GPT) share the same 5h/weekly window.
+    enum AntigravityMenuBarGroup: String, CaseIterable, Identifiable, Sendable {
+        case mostUsed
+        case gemini
+        case claudeGPT
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .mostUsed: "Most used"
+            case .gemini: "Gemini"
+            case .claudeGPT: "Claude & GPT"
+            }
+        }
+    }
+
     private let defaults = UserDefaults.standard
 
     var enabledProviders: Set<ProviderID> {
@@ -105,14 +144,28 @@ final class AppSettings {
     var lowBalanceThreshold: Double {
         didSet { defaults.set(lowBalanceThreshold, forKey: "lowBalanceThreshold") }
     }
+    var antigravityCooldown: AntigravityCooldown {
+        didSet { defaults.set(antigravityCooldown.rawValue, forKey: "antigravityCooldown") }
+    }
+    var antigravityMenuBarGroup: AntigravityMenuBarGroup {
+        didSet { defaults.set(antigravityMenuBarGroup.rawValue, forKey: "antigravityMenuBarGroup") }
+    }
+    /// Optional explicit path to the `agy` executable (empty = auto-detect).
+    var antigravityCLIPath: String {
+        didSet { defaults.set(antigravityCLIPath, forKey: "antigravityCLIPath") }
+    }
+    /// Optional proxy URL override for `agy usage --json` (empty = use macOS system proxy).
+    var antigravityProxyURL: String {
+        didSet { defaults.set(antigravityProxyURL, forKey: "antigravityProxyURL") }
+    }
 
     private init() {
         let defaults = UserDefaults.standard
         if let raw = defaults.stringArray(forKey: "enabledProviders") {
             enabledProviders = Set(raw.compactMap(ProviderID.init(rawValue:)))
         } else {
-            // Popover-only providers (DeepSeek) are opt-in for new users.
-            enabledProviders = Set(ProviderID.allCases.filter { $0 != .deepseek })
+            // Popover-only (DeepSeek) and CLI-backed (Antigravity) providers are opt-in.
+            enabledProviders = Set(ProviderID.allCases.filter { $0 != .deepseek && $0 != .antigravity })
         }
         if let raw = defaults.string(forKey: "primaryProvider"),
            let provider = ProviderID(rawValue: raw),
@@ -141,6 +194,17 @@ final class AppSettings {
         launchAtLogin = defaults.bool(forKey: "launchAtLogin")
         outOfManaAlert = defaults.object(forKey: "outOfManaAlert") as? Bool ?? true
         lowBalanceThreshold = defaults.object(forKey: "lowBalanceThreshold") as? Double ?? 10
+        if let rawCooldown = defaults.object(forKey: "antigravityCooldown") as? Int,
+           let cooldown = AntigravityCooldown(rawValue: rawCooldown) {
+            antigravityCooldown = cooldown
+        } else {
+            // NB: 0 means .manualOnly — never read via defaults.integer(forKey:).
+            antigravityCooldown = .fifteenMinutes
+        }
+        antigravityMenuBarGroup = defaults.string(forKey: "antigravityMenuBarGroup")
+            .flatMap(AntigravityMenuBarGroup.init(rawValue:)) ?? .mostUsed
+        antigravityCLIPath = defaults.string(forKey: "antigravityCLIPath") ?? ""
+        antigravityProxyURL = defaults.string(forKey: "antigravityProxyURL") ?? ""
     }
 
     /// Unknown or missing persisted values fall back per provider to
