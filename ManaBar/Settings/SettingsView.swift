@@ -208,6 +208,7 @@ struct SettingsView: View {
             antigravityCLIPath = settings.antigravityCLIPath
             antigravityProxyURL = settings.antigravityProxyURL
             let customPath = settings.antigravityCLIPath
+            let customProxy = settings.antigravityProxyURL
             let (devinSource, agySource, pacOnly) = await Task.detached {
                 let devin = (try? DevinProvider.discoverCredentials())?.sourceLabel ?? "Not detected"
                 let agy = AntigravityProvider.discoverCLIPath(customPath: customPath) ?? "Not found"
@@ -215,8 +216,11 @@ struct SettingsView: View {
                 return (devin, agy, pac)
             }.value
             devinCredentialSource = devinSource
-            antigravityCLISource = agySource
-            antigravityPACOnly = pacOnly
+            if customPath == settings.antigravityCLIPath,
+               customProxy == settings.antigravityProxyURL {
+                antigravityCLISource = agySource
+                antigravityPACOnly = pacOnly
+            }
         }
     }
 

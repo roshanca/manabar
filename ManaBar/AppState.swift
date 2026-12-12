@@ -19,6 +19,7 @@ final class AppState {
     private var cadenceTask: Task<Void, Never>?
     private var pendingSettingsApply = false
     private var antigravityRetryTask: Task<Void, Never>?
+    private var antigravityRetryID: UUID?
 
     func startCadence() {
         guard cadenceTask == nil else { return }
@@ -58,6 +59,7 @@ final class AppState {
             if activeTrigger == .settingsApply {
                 antigravityRetryTask?.cancel()
                 antigravityRetryTask = nil
+                antigravityRetryID = nil
             }
 
             let enabled = settings.enabledProviders
@@ -108,10 +110,17 @@ final class AppState {
                settings.enabledProviders.contains(.antigravity),
                let delay = await AntigravityUsageService.shared.pendingConfigVerificationDelay() {
                 antigravityRetryTask?.cancel()
+                let retryID = UUID()
+                antigravityRetryID = retryID
                 antigravityRetryTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(delay + 1))
                     guard !Task.isCancelled, let self,
+                          self.antigravityRetryID == retryID,
                           self.settings.enabledProviders.contains(.antigravity) else { return }
+                    // Clear our handle before calling refresh(.settingsApply) so
+                    // refresh() does not cancel the currently executing retry task.
+                    self.antigravityRetryTask = nil
+                    self.antigravityRetryID = nil
                     await self.refresh(trigger: .settingsApply)
                 }
             }

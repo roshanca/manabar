@@ -122,7 +122,10 @@ final class AppSettings {
     /// Which display mode (session/weekly/dual) each provider uses in the
     /// menu bar when primary.
     var menuBarMetric: [ProviderID: MenuBarDisplay] {
-        didSet { defaults.set(menuBarMetric.mapValues(\.rawValue), forKey: "menuBarMetric") }
+        didSet {
+            let encoded = Dictionary(uniqueKeysWithValues: menuBarMetric.map { ($0.key.rawValue, $0.value.rawValue) })
+            defaults.set(encoded, forKey: "menuBarMetric")
+        }
     }
     var refreshInterval: RefreshInterval {
         didSet { defaults.set(refreshInterval.rawValue, forKey: "refreshInterval") }
