@@ -110,7 +110,7 @@ struct ResetsRowView: View {
             } else {
                 Text(detail)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
         }
     }

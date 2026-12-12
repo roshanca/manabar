@@ -23,19 +23,35 @@ enum RelativeReset {
 
 /// Shared color for a used-ratio: mana blue → orange >80% → red >95%.
 enum QuotaColor {
+    private enum Severity {
+        case normal
+        case warning
+        case critical
+    }
+
+    private static func severity(for usedRatio: Double) -> Severity {
+        if usedRatio > 0.95 { return .critical }
+        if usedRatio > 0.8 { return .warning }
+        return .normal
+    }
+
     static func color(for usedRatio: Double) -> Color {
-        if usedRatio > 0.95 { return .red }
-        if usedRatio > 0.8 { return .orange }
-        return Color(red: 0.25, green: 0.55, blue: 1.0) // mana blue
+        switch severity(for: usedRatio) {
+        case .critical: .red
+        case .warning: .orange
+        case .normal: Color(red: 0.25, green: 0.55, blue: 1.0) // mana blue
+        }
     }
 
     /// Higher-contrast text color for percentage labels: neutral primary in the
     /// normal range so numbers stay crisp over translucent backgrounds, shifting
     /// to semantic warning/critical hues above 80% / 95%.
     static func textColor(for usedRatio: Double) -> Color {
-        if usedRatio > 0.95 { return .red }
-        if usedRatio > 0.8 { return .orange }
-        return .primary
+        switch severity(for: usedRatio) {
+        case .critical: .red
+        case .warning: .orange
+        case .normal: .primary
+        }
     }
 }
 
