@@ -95,6 +95,15 @@ struct AntigravityProvider: UsageProvider {
     }
 }
 
+/// Internal probe error wrappers so `AntigravityUsageService` can distinguish
+/// pre-spawn failures (which must not consume the 60s hard floor) and explicit
+/// server rate limits (e.g. structured HTTP/gRPC 429) without inferring them
+/// from user-facing error text.
+fileprivate enum AntigravityProbeError: Error, Sendable {
+    case preSpawn(ProviderFailure)
+    case rateLimited(ProviderFailure)
+}
+
 // MARK: - Cooldown, Backoff & Single-Flight Coordinator
 
 actor AntigravityUsageService {
@@ -138,6 +147,7 @@ actor AntigravityUsageService {
     /// Tracks whether the most recent completed (non-cancelled) probe failed,
     /// independent of whether non-rate-limit backoff was cleared by Apply.
     private var lastOutcomeFailure: ProviderFailure?
+    private var lastOutcomeWasRateLimited = false
     private var configGeneration: UInt64 = 0
     /// True after Settings Apply changed CLI path / proxy until a probe on the
     /// new generation completes, so `.automatic` won't wait 15–60m after the
@@ -169,9 +179,16 @@ actor AntigravityUsageService {
         if case .active(_, _, let isRateLimited, _) = backoff, !isRateLimited {
             backoff = .none
         }
-        if let failure = lastOutcomeFailure, !Self.isRateLimitedFailure(failure) {
+        if lastOutcomeFailure != nil && !lastOutcomeWasRateLimited {
             lastOutcomeFailure = nil
         }
+    }
+
+    private func recordSpawnedAttempt(monotonic: ContinuousClock.Instant, wall: Date) {
+        if let existing = lastAttemptMonotonic, monotonic <= existing { return }
+        lastAttemptMonotonic = monotonic
+        persistedLastAttemptWall = wall
+        UserDefaults.standard.set(wall, forKey: Self.persistedAttemptKey)
     }
 
     /// Remaining seconds until the 60s hard floor allows a `.settingsApply`
@@ -290,6 +307,7 @@ actor AntigravityUsageService {
         if let proxyValidationError = AntigravityProvider.validateProxyURL(config.customProxyURL) {
             let failure = ProviderFailure.notConfigured(proxyValidationError)
             lastOutcomeFailure = failure
+            lastOutcomeWasRateLimited = false
             needsConfigVerification = false
             recordFailure(failure, isRateLimited: false, config: config, now: nowMonotonic)
             throw failure
@@ -304,6 +322,7 @@ actor AntigravityUsageService {
                     "Antigravity CLI (`agy`) not found — install it or set the path in Settings.")
             }
             lastOutcomeFailure = failure
+            lastOutcomeWasRateLimited = false
             needsConfigVerification = false
             recordFailure(failure, isRateLimited: false, config: config, now: nowMonotonic)
             throw failure
@@ -312,12 +331,14 @@ actor AntigravityUsageService {
         let runID = UUID()
         let waiterID = UUID()
         let generation = configGeneration
-        lastAttemptMonotonic = nowMonotonic
-        persistedLastAttemptWall = nowWall
-        UserDefaults.standard.set(nowWall, forKey: Self.persistedAttemptKey)
 
-        let task = Task<ProviderSnapshot, Error> {
-            try await Self.runProbe(executablePath: cliPath, config: config)
+        let task = Task<ProviderSnapshot, Error> { [weak self] in
+            let service = self
+            return try await Self.runProbe(executablePath: cliPath, config: config) { monotonic, wall in
+                Task {
+                    await service?.recordSpawnedAttempt(monotonic: monotonic, wall: wall)
+                }
+            }
         }
         inFlight = InFlightRun(
             id: runID,
@@ -412,13 +433,20 @@ actor AntigravityUsageService {
         var waiterOutcome = outcome
         switch outcome {
         case .success(let snapshot):
+            recordSpawnedAttempt(monotonic: nowMonotonic, wall: Date())
+            if !isCurrentConfig {
+                // Settings Apply superseded this probe's config while it was
+                // running: discard the obsolete snapshot so it cannot overwrite
+                // cache/UI or clear pending verification for the new config.
+                waiterOutcome = .failure(CancellationError())
+                break
+            }
             cachedSnapshot = snapshot
             lastOutcomeFailure = nil
+            lastOutcomeWasRateLimited = false
             currentAutoJitterSeconds = Double.random(in: 0...Self.autoJitterMaxSeconds)
             backoff = .none
-            if isCurrentConfig {
-                needsConfigVerification = false
-            }
+            needsConfigVerification = false
 
         case .failure(let error):
             if error is CancellationError {
@@ -426,9 +454,35 @@ actor AntigravityUsageService {
                 // poison future refreshes with failure backoff.
                 break
             }
-            let failure = (error as? ProviderFailure)
-                ?? .transient("Antigravity could not be refreshed.")
-            let isRateLimited = Self.isRateLimitedFailure(failure)
+            let failure: ProviderFailure
+            let isPreSpawn: Bool
+            let isRateLimited: Bool
+            if case let probeError as AntigravityProbeError = error {
+                switch probeError {
+                case .preSpawn(let underlying):
+                    failure = underlying
+                    isPreSpawn = true
+                    isRateLimited = false
+                case .rateLimited(let underlying):
+                    failure = underlying
+                    isPreSpawn = false
+                    isRateLimited = true
+                }
+            } else if let providerFailure = error as? ProviderFailure {
+                failure = providerFailure
+                isPreSpawn = false
+                isRateLimited = false
+            } else {
+                failure = .transient("Antigravity could not be refreshed.")
+                isPreSpawn = false
+                isRateLimited = false
+            }
+
+            if !isPreSpawn {
+                recordSpawnedAttempt(monotonic: nowMonotonic, wall: Date())
+            }
+            waiterOutcome = .failure(failure)
+
             if !isCurrentConfig && !isRateLimited {
                 // Settings Apply already superseded this probe's config (e.g.
                 // old proxy timed out or failed): do not surface the obsolete
@@ -437,6 +491,7 @@ actor AntigravityUsageService {
                 break
             }
             lastOutcomeFailure = failure
+            lastOutcomeWasRateLimited = isRateLimited
             if isCurrentConfig {
                 needsConfigVerification = false
             }
@@ -450,13 +505,6 @@ actor AntigravityUsageService {
                 pendingOutcomes[waiterID] = waiterOutcome
             }
         }
-    }
-
-    private static func isRateLimitedFailure(_ failure: ProviderFailure) -> Bool {
-        if case .transient(let msg) = failure {
-            return msg.localizedCaseInsensitiveContains("rate limited")
-        }
-        return false
     }
 
     private static func isLongConfigBackoff(_ failure: ProviderFailure) -> Bool {
@@ -525,10 +573,15 @@ actor AntigravityUsageService {
         return failure
     }
 
-    private static func runProbe(executablePath cliPath: String, config: Config) async throws -> ProviderSnapshot {
+    private static func runProbe(
+        executablePath cliPath: String,
+        config: Config,
+        onSpawn: (@Sendable (ContinuousClock.Instant, Date) -> Void)? = nil
+    ) async throws -> ProviderSnapshot {
         let result = try await AntigravityCLI.runUsageJSON(
             executablePath: cliPath,
-            customProxyURL: config.customProxyURL)
+            customProxyURL: config.customProxyURL,
+            onSpawn: onSpawn)
 
         guard !result.timedOut else {
             throw ProviderFailure.transient("Antigravity CLI timed out; will retry later.")
@@ -544,12 +597,18 @@ actor AntigravityUsageService {
 
         if result.exitCode != 0 {
             let classified = AntigravityUsageParser.classifyError(stdout: stdoutText, stderr: stderrText)
-            throw decorateLocationErrorIfPACOnly(classified, customProxyURL: config.customProxyURL)
+            if classified.isRateLimited {
+                throw AntigravityProbeError.rateLimited(classified.failure)
+            }
+            throw decorateLocationErrorIfPACOnly(classified.failure, customProxyURL: config.customProxyURL)
         }
 
         guard !result.stdout.isEmpty else {
             let classified = AntigravityUsageParser.classifyError(stdout: stdoutText, stderr: stderrText)
-            throw decorateLocationErrorIfPACOnly(classified, customProxyURL: config.customProxyURL)
+            if classified.isRateLimited {
+                throw AntigravityProbeError.rateLimited(classified.failure)
+            }
+            throw decorateLocationErrorIfPACOnly(classified.failure, customProxyURL: config.customProxyURL)
         }
 
         do {
@@ -590,18 +649,34 @@ enum AntigravityUsageParser {
         }
     }
 
-    /// Accepts either a plain error string or a structured `{ message / shortError / error }` object.
+    /// Accepts either a plain error string or a structured
+    /// `{ code / status / message / shortError / error }` object.
     private struct FlexibleErrorText: Decodable {
         let text: String
+        let code: Int?
+        let status: String?
+
+        var isRateLimited: Bool {
+            if code == 429 { return true }
+            if let status {
+                let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if normalized == "RESOURCE_EXHAUSTED" || normalized == "TOO_MANY_REQUESTS" {
+                    return true
+                }
+            }
+            return false
+        }
 
         private enum CodingKeys: String, CodingKey {
-            case message, shortError, error
+            case message, shortError, error, code, status
         }
 
         init(from decoder: Decoder) throws {
             if let single = try? decoder.singleValueContainer(),
                let string = try? single.decode(String.self) {
                 text = string
+                code = nil
+                status = nil
                 return
             }
             if let keyed = try? decoder.container(keyedBy: CodingKeys.self) {
@@ -609,9 +684,21 @@ enum AntigravityUsageParser {
                     ?? (try? keyed.decode(String.self, forKey: .shortError))
                     ?? (try? keyed.decode(String.self, forKey: .error))
                     ?? ""
+                if let intCode = try? keyed.decode(Int.self, forKey: .code) {
+                    code = intCode
+                    status = try? keyed.decode(String.self, forKey: .status)
+                } else if let strCode = try? keyed.decode(String.self, forKey: .code) {
+                    code = Int(strCode.trimmingCharacters(in: .whitespacesAndNewlines))
+                    status = (try? keyed.decode(String.self, forKey: .status)) ?? strCode
+                } else {
+                    code = nil
+                    status = try? keyed.decode(String.self, forKey: .status)
+                }
                 return
             }
             text = ""
+            code = nil
+            status = nil
         }
     }
 
@@ -673,7 +760,10 @@ enum AntigravityUsageParser {
         } catch {
             let text = String(data: jsonData, encoding: .utf8) ?? ""
             if let classified = maybeClassifyKnownText(text) {
-                throw classified
+                if classified.isRateLimited {
+                    throw AntigravityProbeError.rateLimited(classified.failure)
+                }
+                throw classified.failure
             }
             throw ProviderFailure.transient("Could not parse Antigravity usage response.")
         }
@@ -681,9 +771,16 @@ enum AntigravityUsageParser {
         if let rawStatus = envelope.status?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawStatus.isEmpty,
            rawStatus.uppercased() != "SUCCESS" {
+            if envelope.error?.isRateLimited == true {
+                throw AntigravityProbeError.rateLimited(
+                    .transient("Antigravity rate limited the check; backing off automatically."))
+            }
             let errText = envelope.error?.text ?? ""
             if let classified = maybeClassifyKnownText(errText) {
-                throw classified
+                if classified.isRateLimited {
+                    throw AntigravityProbeError.rateLimited(classified.failure)
+                }
+                throw classified.failure
             }
             let upper = rawStatus.uppercased()
             if Self.allowedErrorStatuses.contains(upper) {
@@ -802,12 +899,34 @@ enum AntigravityUsageParser {
             fetchedAt: fetchedAt)
     }
 
-    static func classifyError(stdout: String, stderr: String) -> ProviderFailure {
+    struct ClassifiedFailure: Sendable {
+        let failure: ProviderFailure
+        let isRateLimited: Bool
+    }
+
+    static func classifyError(stdout: String, stderr: String) -> ClassifiedFailure {
+        if let data = stdout.data(using: .utf8) {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            if let envelope = try? decoder.decode(Envelope.self, from: data),
+               let error = envelope.error {
+                if error.isRateLimited {
+                    return ClassifiedFailure(
+                        failure: .transient("Antigravity rate limited the check; backing off automatically."),
+                        isRateLimited: true)
+                }
+                if let classified = maybeClassifyKnownText(error.text) {
+                    return classified
+                }
+            }
+        }
         let combined = "\(stderr)\n\(stdout)"
         if let classified = maybeClassifyKnownText(combined) {
             return classified
         }
-        return .transient("Antigravity CLI failed — run `agy usage` in a terminal to check.")
+        return ClassifiedFailure(
+            failure: .transient("Antigravity CLI failed — run `agy usage` in a terminal to check."),
+            isRateLimited: false)
     }
 
     /// Formats arbitrary finite `remaining_amount` values without trapping on
@@ -825,17 +944,21 @@ enum AntigravityUsageParser {
         return clamped.formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
     }
 
-    private static func maybeClassifyKnownText(_ text: String) -> ProviderFailure? {
+    private static func maybeClassifyKnownText(_ text: String) -> ClassifiedFailure? {
         let lower = text.lowercased()
         if lower.contains("unknown command") || lower.contains("unknown flag")
             || lower.contains("flag provided but not defined") {
-            return .notConfigured(
-                "Antigravity CLI is outdated — run `agy update` to enable `agy usage --json`.")
+            return ClassifiedFailure(
+                failure: .notConfigured(
+                    "Antigravity CLI is outdated — run `agy update` to enable `agy usage --json`."),
+                isRateLimited: false)
         }
         if lower.contains("not currently available in your location")
             || lower.contains("eligibility check failed") {
-            return .transient(
-                "Antigravity unavailable in this location — check your proxy or account region.")
+            return ClassifiedFailure(
+                failure: .transient(
+                    "Antigravity unavailable in this location — check your proxy or account region."),
+                isRateLimited: false)
         }
         if lower.contains("authentication required")
             || lower.contains("not signed in")
@@ -843,8 +966,10 @@ enum AntigravityUsageParser {
             || lower.contains("please sign in")
             || lower.contains("invalid_grant")
             || lower.contains("unauthorized") {
-            return .authExpired(
-                "Antigravity CLI not signed in — run `agy` in a terminal to log in.")
+            return ClassifiedFailure(
+                failure: .authExpired(
+                    "Antigravity CLI not signed in — run `agy` in a terminal to log in."),
+                isRateLimited: false)
         }
         if lower.contains("http 429")
             || lower.contains("code 429")
@@ -853,7 +978,9 @@ enum AntigravityUsageParser {
             || lower.contains("too many requests")
             || lower.contains("rate limit")
             || lower.contains("resource_exhausted") {
-            return .transient("Antigravity rate limited the check; backing off automatically.")
+            return ClassifiedFailure(
+                failure: .transient("Antigravity rate limited the check; backing off automatically."),
+                isRateLimited: true)
         }
         return nil
     }
@@ -947,14 +1074,23 @@ enum AntigravityCLI {
     /// - static macOS HTTP/HTTPS/SOCKS system proxies (or validated Settings override)
     /// - bounded poll-based pipe reads, stdin `/dev/null`, and unified lifecycle
     ///   teardown that kills the process group before reaping `pid`.
-    static func runUsageJSON(executablePath: String,
-                             customProxyURL: String,
-                             timeoutSeconds: TimeInterval = defaultTimeoutSeconds) async throws -> RunResult {
+    static func runUsageJSON(
+        executablePath: String,
+        customProxyURL: String,
+        timeoutSeconds: TimeInterval = defaultTimeoutSeconds,
+        onSpawn: (@Sendable (ContinuousClock.Instant, Date) -> Void)? = nil
+    ) async throws -> RunResult {
         if let err = AntigravityProvider.validateProxyURL(customProxyURL) {
-            throw ProviderFailure.notConfigured(err)
+            throw AntigravityProbeError.preSpawn(.notConfigured(err))
         }
 
-        let probeDir = try makeProbeDirectory()
+        let probeDir: URL
+        do {
+            probeDir = try makeProbeDirectory()
+        } catch {
+            throw AntigravityProbeError.preSpawn(
+                .transient("Failed to prepare temporary directory for Antigravity CLI."))
+        }
         defer { try? FileManager.default.removeItem(at: probeDir) }
 
         let env = buildEnvironment(probeDir: probeDir, customProxyURL: customProxyURL)
@@ -963,7 +1099,8 @@ enum AntigravityCLI {
             arguments: [executablePath, "usage", "--json"],
             environment: env,
             workingDirectory: probeDir.path(percentEncoded: false),
-            timeoutSeconds: timeoutSeconds)
+            timeoutSeconds: timeoutSeconds,
+            onSpawn: onSpawn)
     }
 
     private static func makeProbeDirectory() throws -> URL {
@@ -1388,19 +1525,22 @@ enum AntigravityCLI {
         }
     }
 
-    private static func spawnAndCollect(executablePath: String,
-                                        arguments: [String],
-                                        environment: [String: String],
-                                        workingDirectory: String,
-                                        timeoutSeconds: TimeInterval) async throws -> RunResult {
+    private static func spawnAndCollect(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        workingDirectory: String,
+        timeoutSeconds: TimeInterval,
+        onSpawn: (@Sendable (ContinuousClock.Instant, Date) -> Void)? = nil
+    ) async throws -> RunResult {
         var stdoutFDs: [Int32] = [-1, -1]
         var stderrFDs: [Int32] = [-1, -1]
         guard pipe(&stdoutFDs) == 0 else {
-            throw ProviderFailure.transient("Failed to create pipe for Antigravity CLI.")
+            throw AntigravityProbeError.preSpawn(.transient("Failed to create pipe for Antigravity CLI."))
         }
         guard pipe(&stderrFDs) == 0 else {
             close(stdoutFDs[0]); close(stdoutFDs[1])
-            throw ProviderFailure.transient("Failed to create stderr pipe for Antigravity CLI.")
+            throw AntigravityProbeError.preSpawn(.transient("Failed to create stderr pipe for Antigravity CLI."))
         }
 
         var pipesOwnedByCleanup = true
@@ -1413,7 +1553,7 @@ enum AntigravityCLI {
 
         var actions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&actions) == 0 else {
-            throw ProviderFailure.transient("Failed to initialize process actions.")
+            throw AntigravityProbeError.preSpawn(.transient("Failed to initialize process actions."))
         }
         defer { posix_spawn_file_actions_destroy(&actions) }
 
@@ -1421,24 +1561,24 @@ enum AntigravityCLI {
               posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
               posix_spawn_file_actions_adddup2(&actions, stdoutFDs[1], STDOUT_FILENO) == 0,
               posix_spawn_file_actions_adddup2(&actions, stderrFDs[1], STDERR_FILENO) == 0 else {
-            throw ProviderFailure.transient("Failed to configure Antigravity CLI descriptors.")
+            throw AntigravityProbeError.preSpawn(.transient("Failed to configure Antigravity CLI descriptors."))
         }
         for fd in [stdoutFDs[0], stdoutFDs[1], stderrFDs[0], stderrFDs[1]] where fd > STDERR_FILENO {
             guard posix_spawn_file_actions_addclose(&actions, fd) == 0 else {
-                throw ProviderFailure.transient("Failed to configure Antigravity CLI descriptors.")
+                throw AntigravityProbeError.preSpawn(.transient("Failed to configure Antigravity CLI descriptors."))
             }
         }
 
         var attr: posix_spawnattr_t?
         guard posix_spawnattr_init(&attr) == 0 else {
-            throw ProviderFailure.transient("Failed to initialize process attributes.")
+            throw AntigravityProbeError.preSpawn(.transient("Failed to initialize process attributes."))
         }
         defer { posix_spawnattr_destroy(&attr) }
 
         // Child leads its own process group (`pgid == pid`) and inherits no extra FDs.
         guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
               posix_spawnattr_setpgroup(&attr, 0) == 0 else {
-            throw ProviderFailure.transient("Failed to configure Antigravity CLI process group.")
+            throw AntigravityProbeError.preSpawn(.transient("Failed to configure Antigravity CLI process group."))
         }
 
         var cArgs: [UnsafeMutablePointer<CChar>?] = []
@@ -1450,7 +1590,7 @@ enum AntigravityCLI {
 
         for arg in arguments {
             guard let dup = strdup(arg) else {
-                throw ProviderFailure.transient("Failed to allocate Antigravity CLI arguments.")
+                throw AntigravityProbeError.preSpawn(.transient("Failed to allocate Antigravity CLI arguments."))
             }
             cArgs.append(dup)
         }
@@ -1458,7 +1598,7 @@ enum AntigravityCLI {
 
         for (key, value) in environment {
             guard let dup = strdup("\(key)=\(value)") else {
-                throw ProviderFailure.transient("Failed to allocate Antigravity CLI environment.")
+                throw AntigravityProbeError.preSpawn(.transient("Failed to allocate Antigravity CLI environment."))
             }
             cEnv.append(dup)
         }
@@ -1471,11 +1611,14 @@ enum AntigravityCLI {
                 ENOEXEC, ENOENT, EACCES, ENOTDIR, EISDIR, ELOOP, ENAMETOOLONG,
             ]
             if configErrnos.contains(spawnStatus) {
-                throw ProviderFailure.notConfigured(
-                    "Antigravity CLI could not be executed (errno \(spawnStatus)) — check the path in Settings.")
+                throw AntigravityProbeError.preSpawn(.notConfigured(
+                    "Antigravity CLI could not be executed (errno \(spawnStatus)) — check the path in Settings."))
             }
-            throw ProviderFailure.transient("Failed to launch Antigravity CLI (errno \(spawnStatus)).")
+            throw AntigravityProbeError.preSpawn(
+                .transient("Failed to launch Antigravity CLI (errno \(spawnStatus))."))
         }
+
+        onSpawn?(ContinuousClock.now, Date())
 
         // Ownership of read ends now transfers to SubprocessLifecycle; close write ends immediately.
         pipesOwnedByCleanup = false
