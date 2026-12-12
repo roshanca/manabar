@@ -802,17 +802,11 @@ enum AntigravityUsageParser {
             throw ProviderFailure.transient("Could not parse Antigravity usage response.")
         }
 
-        if let error = envelope.error {
-            if error.isRateLimited {
-                throw AntigravityProbeError.rateLimited(
-                    .transient("Antigravity rate limited the check; backing off automatically."))
+        if let classified = classifyStructuredJSON(data: jsonData) {
+            if classified.isRateLimited {
+                throw AntigravityProbeError.rateLimited(classified.failure)
             }
-            if let classified = maybeClassifyKnownText(error.text) {
-                if classified.isRateLimited {
-                    throw AntigravityProbeError.rateLimited(classified.failure)
-                }
-                throw classified.failure
-            }
+            throw classified.failure
         }
 
         if let rawStatus = envelope.status?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -941,45 +935,53 @@ enum AntigravityUsageParser {
     }
 
     static func classifyError(stdout: String, stderr: String) -> ClassifiedFailure {
+        var firstNonRateLimit: ClassifiedFailure?
         for stream in [stdout, stderr] where !stream.isEmpty {
-            if let structured = classifyStructuredJSON(stream) {
-                return structured
+            if let data = stream.data(using: .utf8),
+               let structured = classifyStructuredJSON(data: data) {
+                if structured.isRateLimited { return structured }
+                if firstNonRateLimit == nil { firstNonRateLimit = structured }
             }
         }
         let combined = "\(stderr)\n\(stdout)"
         if let classified = maybeClassifyKnownText(combined) {
-            return classified
+            if classified.isRateLimited { return classified }
+            if firstNonRateLimit == nil { firstNonRateLimit = classified }
+        }
+        if let firstNonRateLimit {
+            return firstNonRateLimit
         }
         return ClassifiedFailure(
             failure: .transient("Antigravity CLI failed — run `agy usage` in a terminal to check."),
             isRateLimited: false)
     }
 
-    private static func classifyStructuredJSON(_ raw: String) -> ClassifiedFailure? {
-        guard let data = raw.data(using: .utf8) else { return nil }
+    private static func classifyStructuredJSON(data: Data) -> ClassifiedFailure? {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        var candidates: [FlexibleErrorText] = []
         if let envelope = try? decoder.decode(Envelope.self, from: data),
-           let error = envelope.error {
-            if error.isRateLimited {
-                return ClassifiedFailure(
-                    failure: .transient("Antigravity rate limited the check; backing off automatically."),
-                    isRateLimited: true)
-            }
-            if let classified = maybeClassifyKnownText(error.text) {
-                return classified
-            }
-        } else if let error = try? decoder.decode(FlexibleErrorText.self, from: data) {
-            if error.isRateLimited {
-                return ClassifiedFailure(
-                    failure: .transient("Antigravity rate limited the check; backing off automatically."),
-                    isRateLimited: true)
-            }
-            if let classified = maybeClassifyKnownText(error.text) {
-                return classified
+           let nested = envelope.error {
+            candidates.append(nested)
+        }
+        if let topLevel = try? decoder.decode(FlexibleErrorText.self, from: data) {
+            candidates.append(topLevel)
+        }
+
+        if candidates.contains(where: \.isRateLimited) {
+            return ClassifiedFailure(
+                failure: .transient("Antigravity rate limited the check; backing off automatically."),
+                isRateLimited: true)
+        }
+        var firstNonRateLimit: ClassifiedFailure?
+        for candidate in candidates {
+            if let classified = maybeClassifyKnownText(candidate.text) {
+                if classified.isRateLimited { return classified }
+                if firstNonRateLimit == nil { firstNonRateLimit = classified }
             }
         }
-        return nil
+        return firstNonRateLimit
     }
 
     /// Formats arbitrary finite `remaining_amount` values without trapping on
