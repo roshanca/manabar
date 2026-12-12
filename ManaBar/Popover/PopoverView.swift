@@ -19,7 +19,7 @@ struct PopoverView: View {
                 } else if let lastRefresh = appState.lastRefresh {
                     Text("updated \(RelativeReset.ageString(lastRefresh))")
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -70,6 +70,7 @@ struct PopoverView: View {
         }
         .padding(14)
         .frame(width: 360)
+        .background(Color(.windowBackgroundColor).opacity(0.78).ignoresSafeArea())
         .onAppear {
             // Opening the popover always fetches fresh data.
             Task { await appState.refresh() }

@@ -28,6 +28,15 @@ enum QuotaColor {
         if usedRatio > 0.8 { return .orange }
         return Color(red: 0.25, green: 0.55, blue: 1.0) // mana blue
     }
+
+    /// Higher-contrast text color for percentage labels: neutral primary in the
+    /// normal range so numbers stay crisp over translucent backgrounds, shifting
+    /// to semantic warning/critical hues above 80% / 95%.
+    static func textColor(for usedRatio: Double) -> Color {
+        if usedRatio > 0.95 { return .red }
+        if usedRatio > 0.8 { return .orange }
+        return .primary
+    }
 }
 
 /// A mana-bar style progress bar. `paceRatio` (elapsed-time fraction of the
@@ -47,7 +56,7 @@ struct QuotaBar: View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 ZStack(alignment: .leading) {
-                    Capsule().fill(.primary.opacity(0.12))
+                    Capsule().fill(.primary.opacity(0.15))
                     Capsule()
                         .fill(QuotaColor.color(for: usedRatio))
                         .frame(width: max(height, geometry.size.width * min(max(usedRatio, 0), 1)))

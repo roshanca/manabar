@@ -21,7 +21,7 @@ struct QuotaRowView: View {
                     .font(.callout.weight(.medium))
                 Text(RelativeReset.format(metric.resetDate, now: now))
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             .frame(width: 92, alignment: .leading)
@@ -32,7 +32,7 @@ struct QuotaRowView: View {
 
             Text(percentText)
                 .font(.callout.bold().monospacedDigit())
-                .foregroundStyle(QuotaColor.color(for: metric.usedRatio))
+                .foregroundStyle(QuotaColor.textColor(for: metric.usedRatio))
                 .frame(minWidth: 36, alignment: .trailing)
         }
     }
