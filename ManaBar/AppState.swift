@@ -1,7 +1,44 @@
+import AppKit
 import Foundation
 import OSLog
 
 private let logger = Logger(subsystem: "com.roshan.manabar", category: "refresh")
+
+/// Owns NotificationCenter block-observer tokens and removes them deterministically
+/// on deallocation without needing `@MainActor` access inside `deinit`.
+private final class SystemObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(NotificationCenter, NSObjectProtocol)] = []
+
+    func add(_ token: NSObjectProtocol, to center: NotificationCenter) {
+        lock.lock()
+        entries.append((center, token))
+        lock.unlock()
+    }
+
+    deinit {
+        lock.lock()
+        let copy = entries
+        entries.removeAll()
+        lock.unlock()
+        for (center, token) in copy {
+            center.removeObserver(token)
+        }
+    }
+}
+
+/// User-visible outcome of an automatic pre-expiry Codex reset evaluation.
+struct CodexAutoResetNotice: Sendable, Equatable {
+    enum Kind: Sendable, Equatable {
+        case claimed
+        case skipped
+        case failed
+    }
+
+    let kind: Kind
+    let message: String
+    let timestamp: Date
+}
 
 /// Global app state: latest snapshot per provider, refresh cadence, staleness.
 /// Zero CPU between refreshes — the cadence is a sleeping Task.
@@ -15,13 +52,30 @@ final class AppState {
     private(set) var failures: [ProviderID: String] = [:]
     private(set) var lastRefresh: Date?
     private(set) var isRefreshing = false
+    private(set) var isAutoClaimingCodexReset = false
+    private(set) var codexAutoResetNotice: CodexAutoResetNotice?
 
     private var cadenceTask: Task<Void, Never>?
     private var pendingSettingsApply = false
     private var antigravityRetryTask: Task<Void, Never>?
     private var antigravityRetryID: UUID?
 
+    private var isClaimingCodexReset = false
+    private var codexAutoResetTask: Task<Void, Never>?
+    private var codexAutoResetScheduleID: UUID?
+    private var codexAutoResetAuthGeneration: UInt64 = 0
+    private var codexAutoResetStates: [String: CodexAutoResetCreditState] = [:]
+    /// Last confirmed credit inventory — preserved when a partial refresh gets
+    /// `detailsLoaded == false` so scheduling and retries stay intact.
+    private var lastKnownCodexResetItems: [ResetCredits.Item] = []
+    /// Ambiguous consume POST awaiting idempotent reconciliation, tracked
+    /// independently of available credit inventory.
+    private var codexPendingReconciliation: CodexPendingReconciliation?
+    private let systemObservers = SystemObserverBag()
+    private var systemObserversInstalled = false
+
     func startCadence() {
+        installSystemObserversIfNeeded()
         guard cadenceTask == nil else { return }
         cadenceTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -31,6 +85,34 @@ final class AppState {
                 try? await Task.sleep(for: .seconds(interval))
             }
         }
+    }
+
+    private func installSystemObserversIfNeeded() {
+        guard !systemObserversInstalled else { return }
+        systemObserversInstalled = true
+        let wakeCenter = NSWorkspace.shared.notificationCenter
+        let wakeToken = wakeCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCodexAutoReset()
+            }
+        }
+        systemObservers.add(wakeToken, to: wakeCenter)
+
+        let clockCenter = NotificationCenter.default
+        let clockToken = clockCenter.addObserver(
+            forName: .NSSystemClockDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCodexAutoReset()
+            }
+        }
+        systemObservers.add(clockToken, to: clockCenter)
     }
 
     /// Call after the refresh interval changes so the new cadence takes effect.
@@ -94,6 +176,10 @@ final class AppState {
                         snapshots[id] = snapshot
                         failures[id] = nil
                         logger.info("\(id.rawValue): ok, \(snapshot.metrics.count) metrics")
+                        if id == .codex {
+                            applyCodexSnapshotMetadata(snapshot)
+                            scheduleCodexAutoReset()
+                        }
                     } else if let failure {
                         failures[id] = failure
                         // Failure messages are provider-sanitized; never log raw errors (may contain credentials).
@@ -131,19 +217,467 @@ final class AppState {
 
     // MARK: - Codex limit resets
 
-    /// Spends one Codex rate-limit reset credit. `redeemRequestID` is the
-    /// view's idempotency key — retries reuse it so a lost answer can't
-    /// double-spend. Every definitive outcome refreshes right away so the
-    /// meters and the reset count drop in place.
-    func claimCodexReset(redeemRequestID: String) async -> CodexResetClaimService.Outcome {
-        let outcome = await CodexResetClaimService.shared.claim(redeemRequestID: redeemRequestID)
+    /// Spends one Codex rate-limit reset credit. When `creditID` is provided,
+    /// only that specific credit may be spent (preventing a stale confirmation
+    /// from spending a different credit if the original one vanished).
+    /// `redeemRequestID` is the view's idempotency key — retries reuse it so a
+    /// lost answer can't double-spend.
+    func claimCodexReset(
+        creditID: String? = nil,
+        redeemRequestID: String
+    ) async -> CodexResetClaimService.Outcome {
+        guard !isClaimingCodexReset else {
+            return .failed("Another Codex reset claim is already in progress.")
+        }
+        cancelCodexAutoResetTask()
+        isClaimingCodexReset = true
+        defer {
+            isClaimingCodexReset = false
+            scheduleCodexAutoReset()
+        }
+
+        let outcome = await CodexResetClaimService.shared.claim(
+            creditID: creditID,
+            redeemRequestID: redeemRequestID
+        )
         switch outcome {
         case .success, .nothingToReset, .noCredit:
+            await refreshCodexSnapshot()
             await refresh()
-        case .authExpired, .failed:
+        case .authExpired, .cancelled, .failed:
             break
         }
         return outcome
+    }
+
+    func dismissCodexAutoResetNotice() {
+        codexAutoResetNotice = nil
+    }
+
+    /// Re-evaluates scheduling after any Codex auto-use setting or enabled-provider change.
+    func codexAutoResetSettingsChanged() {
+        codexAutoResetAuthGeneration &+= 1
+        // Allow previously skipped/deferred/retry credits to be reconsidered
+        // under the updated threshold or lead time. Pending reconciliation of
+        // an already-sent POST stays tracked independently.
+        codexAutoResetStates.removeAll()
+        scheduleCodexAutoReset()
+    }
+
+    /// Schedules a single zero-CPU wakeup for the earliest expiring Codex reset
+    /// credit (or an active ambiguous-POST reconciliation) so auto-use fires on
+    /// time regardless of the refresh interval.
+    func scheduleCodexAutoReset() {
+        cancelCodexAutoResetTask()
+
+        guard !isClaimingCodexReset else { return }
+
+        let autoUseEnabled = settings.codexAutoUseExpiringReset
+            && settings.enabledProviders.contains(.codex)
+        let now = Date()
+        guard let targetDate = CodexAutoResetPolicy.nextCheckDate(
+            items: lastKnownCodexResetItems,
+            leadTime: settings.codexAutoResetLeadTime.seconds,
+            creditStates: codexAutoResetStates,
+            pendingReconciliation: codexPendingReconciliation,
+            autoUseEnabled: autoUseEnabled,
+            now: now
+        ) else {
+            return
+        }
+
+        let scheduleID = UUID()
+        codexAutoResetScheduleID = scheduleID
+        let delay = max(targetDate.timeIntervalSince(now), 0)
+
+        codexAutoResetTask = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, let self,
+                  self.codexAutoResetScheduleID == scheduleID else { return }
+            // Clear our handle before running so rescheduling at completion
+            // does not cancel the currently executing task.
+            self.codexAutoResetTask = nil
+            self.codexAutoResetScheduleID = nil
+            await self.runCodexAutoResetCheck()
+        }
+    }
+
+    private func cancelCodexAutoResetTask() {
+        codexAutoResetTask?.cancel()
+        codexAutoResetTask = nil
+        codexAutoResetScheduleID = nil
+    }
+
+    /// Directly refreshes only Codex usage so auto-reset never gets dropped by
+    /// an unrelated in-flight full refresh or triggers other providers.
+    @discardableResult
+    private func refreshCodexSnapshot() async -> ProviderSnapshot? {
+        do {
+            let snapshot = try await CodexProvider().fetchUsage()
+            snapshots[.codex] = snapshot
+            failures[.codex] = nil
+            applyCodexSnapshotMetadata(snapshot)
+            return snapshot
+        } catch is CancellationError {
+            return nil
+        } catch {
+            let message = (error as? ProviderFailure)?.userMessage
+                ?? "Codex could not be refreshed."
+            failures[.codex] = message
+            logger.error("codex auto-reset refresh failed: \(message, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// Updates last-known inventory and prunes credit states ONLY when the
+    /// snapshot carries a confirmed credit inventory (`resetInventoryConfirmed`).
+    /// Omitted fields or partial detail failures preserve prior inventory and
+    /// retry state.
+    private func applyCodexSnapshotMetadata(_ snapshot: ProviderSnapshot) {
+        guard snapshot.resetInventoryConfirmed else { return }
+        lastKnownCodexResetItems = snapshot.resets?.items ?? []
+
+        let activeIDs = Set(lastKnownCodexResetItems.map(\.id))
+        for (creditID, state) in codexAutoResetStates {
+            if !activeIDs.contains(creditID) {
+                codexAutoResetStates[creditID] = nil
+            } else if case .awaitingFetchRetry = state {
+                // Confirmed snapshot arrived — clear fetch-failure backoff so
+                // due credits evaluate right away.
+                codexAutoResetStates[creditID] = nil
+            }
+        }
+    }
+
+    private func runCodexAutoResetCheck() async {
+        guard !isClaimingCodexReset else { return }
+
+        let now = Date()
+        if let pending = codexPendingReconciliation {
+            // Never start an ordinary claim while an ambiguous POST awaits
+            // reconciliation; wait until `pending.retryAt` is due.
+            guard now.addingTimeInterval(CodexAutoResetPolicy.timerJitterTolerance) >= pending.retryAt else {
+                scheduleCodexAutoReset()
+                return
+            }
+            isClaimingCodexReset = true
+            isAutoClaimingCodexReset = true
+            defer {
+                isClaimingCodexReset = false
+                isAutoClaimingCodexReset = false
+                scheduleCodexAutoReset()
+            }
+            await runPendingReconciliation(pending)
+            return
+        }
+
+        let autoUseEnabled = settings.codexAutoUseExpiringReset
+            && settings.enabledProviders.contains(.codex)
+        guard autoUseEnabled else { return }
+
+        isClaimingCodexReset = true
+        isAutoClaimingCodexReset = true
+        defer {
+            isClaimingCodexReset = false
+            isAutoClaimingCodexReset = false
+            scheduleCodexAutoReset()
+        }
+
+        // Always verify live usage and confirmed credit list right before spending.
+        let freshSnapshot = await refreshCodexSnapshot()
+        guard let freshSnapshot, freshSnapshot.resetInventoryConfirmed else {
+            let failureNow = Date()
+            let result = CodexAutoResetPolicy.recordFetchFailure(
+                items: lastKnownCodexResetItems,
+                leadTime: settings.codexAutoResetLeadTime.seconds,
+                creditStates: codexAutoResetStates,
+                now: failureNow
+            )
+            codexAutoResetStates = result.updatedStates
+            if !result.exhaustedCreditIDs.isEmpty {
+                codexAutoResetNotice = CodexAutoResetNotice(
+                    kind: .failed,
+                    message: "Auto-use couldn't verify Codex reset credits before expiry.",
+                    timestamp: failureNow
+                )
+            }
+            return
+        }
+
+        let authGeneration = codexAutoResetAuthGeneration
+        guard settings.codexAutoUseExpiringReset,
+              settings.enabledProviders.contains(.codex) else {
+            return
+        }
+
+        let evalNow = Date()
+        let leadTime = settings.codexAutoResetLeadTime.seconds
+        let decision = CodexAutoResetPolicy.evaluate(
+            snapshot: freshSnapshot,
+            leadTime: leadTime,
+            minUsagePercent: settings.codexAutoResetMinUsage.rawValue,
+            creditStates: codexAutoResetStates,
+            pendingReconciliation: codexPendingReconciliation,
+            now: evalNow
+        )
+
+        switch decision {
+        case .none:
+            return
+
+        case .deferForFinalCheck(let item, let retryAt, let reason):
+            codexAutoResetStates[item.id] = .awaitingFinalCheck(retryAt: retryAt)
+            logger.info("codex auto-reset deferred for \(item.id, privacy: .public) (\(reason, privacy: .public)); final check scheduled")
+
+        case .skip(let item, let reason):
+            codexAutoResetStates[item.id] = .terminal
+            codexAutoResetNotice = CodexAutoResetNotice(
+                kind: .skipped,
+                message: "Skipped expiring reset (\(reason)).",
+                timestamp: evalNow
+            )
+            logger.info("codex auto-reset skipped for \(item.id, privacy: .public): \(reason, privacy: .public)")
+
+        case .claim(let item, let expiry, let previousAttempts, let wasFinalCheck):
+            let requestID = UUID().uuidString
+            let outcome = await CodexResetClaimService.shared.claimExpiring(
+                creditID: item.id,
+                leadTime: leadTime,
+                redeemRequestID: requestID
+            ) { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    return self.codexAutoResetAuthGeneration == authGeneration
+                        && self.settings.codexAutoUseExpiringReset
+                        && self.settings.enabledProviders.contains(.codex)
+                }
+            }
+            let finishedAt = Date()
+            switch outcome {
+            case .cancelled:
+                logger.info("codex auto-reset aborted before POST for \(item.id, privacy: .public): settings changed")
+
+            case .success:
+                codexAutoResetStates[item.id] = .terminal
+                codexAutoResetNotice = CodexAutoResetNotice(
+                    kind: .claimed,
+                    message: "Auto-used expiring reset credit.",
+                    timestamp: finishedAt
+                )
+                logger.info("codex auto-reset claimed credit \(item.id, privacy: .public)")
+                await refreshCodexSnapshot()
+
+            case .nothingToReset:
+                if !wasFinalCheck,
+                   let retryAt = CodexAutoResetPolicy.finalCheckDate(expiry: expiry, now: finishedAt) {
+                    codexAutoResetStates[item.id] = .awaitingFinalCheck(retryAt: retryAt)
+                    logger.info("codex auto-reset got nothing_to_reset for \(item.id, privacy: .public); final check scheduled")
+                } else {
+                    codexAutoResetStates[item.id] = .terminal
+                    codexAutoResetNotice = CodexAutoResetNotice(
+                        kind: .skipped,
+                        message: "Skipped expiring reset — nothing to reset.",
+                        timestamp: finishedAt
+                    )
+                    logger.info("codex auto-reset skipped \(item.id, privacy: .public): nothing_to_reset")
+                }
+                await refreshCodexSnapshot()
+
+            case .noCredit:
+                codexAutoResetStates[item.id] = .terminal
+                logger.info("codex auto-reset credit \(item.id, privacy: .public) no longer eligible")
+                await refreshCodexSnapshot()
+
+            case .authExpired:
+                codexAutoResetStates[item.id] = .terminal
+                codexAutoResetNotice = CodexAutoResetNotice(
+                    kind: .failed,
+                    message: "Auto-use failed — Codex sign-in expired.",
+                    timestamp: finishedAt
+                )
+                logger.error("codex auto-reset failed: auth expired")
+
+            case .failed(let message):
+                let postWasAttempted = await CodexResetClaimService.shared.hasPendingClaim(
+                    redeemRequestID: requestID
+                )
+                if postWasAttempted {
+                    // Consume POST was attempted and its answer was lost — track
+                    // reconciliation independently of the credit inventory.
+                    codexPendingReconciliation = CodexPendingReconciliation(
+                        creditID: item.id,
+                        expiry: expiry,
+                        redeemRequestID: requestID,
+                        attempts: 1,
+                        retryAt: finishedAt.addingTimeInterval(CodexAutoResetPolicy.retryDelay)
+                    )
+                    logger.error("codex auto-reset POST outcome uncertain for \(item.id, privacy: .public): \(message, privacy: .public); scheduling reconciliation")
+                } else {
+                    let nextAttempts = previousAttempts + 1
+                    if nextAttempts < CodexAutoResetPolicy.maxRetryAttempts,
+                       let retryAt = CodexAutoResetPolicy.nextRetryDate(expiry: expiry, now: finishedAt) {
+                        codexAutoResetStates[item.id] = .awaitingPrePostRetry(
+                            attempts: nextAttempts,
+                            retryAt: retryAt
+                        )
+                        logger.error("codex auto-reset pre-POST attempt \(nextAttempts) failed: \(message, privacy: .public); retrying")
+                    } else {
+                        codexAutoResetStates[item.id] = .terminal
+                        codexAutoResetNotice = CodexAutoResetNotice(
+                            kind: .failed,
+                            message: "Auto-use failed: \(message)",
+                            timestamp: finishedAt
+                        )
+                        logger.error("codex auto-reset gave up after \(nextAttempts) pre-POST attempts: \(message, privacy: .public)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reconciles an earlier consume POST whose HTTP response was lost.
+    /// - When the credit is confirmed absent from inventory, replaying the
+    ///   original `(creditID, redeemRequestID)` cannot spend a fresh credit and
+    ///   proves via `already_redeemed` whether the earlier POST landed.
+    /// - When the credit is confirmed still present, only replays if auto-use
+    ///   remains authorized and the credit still qualifies; otherwise clears
+    ///   the pending binding and reports an explicit uncertain-outcome notice.
+    private func runPendingReconciliation(_ pending: CodexPendingReconciliation) async {
+        let freshSnapshot = await refreshCodexSnapshot()
+        let now = Date()
+        guard let freshSnapshot, freshSnapshot.resetInventoryConfirmed else {
+            await scheduleOrAbandonReconciliation(pending, now: now, reason: "could not confirm Codex reset inventory")
+            return
+        }
+
+        let liveItem = freshSnapshot.resets?.items.first(where: { $0.id == pending.creditID })
+        let outcome: CodexResetClaimService.Outcome
+
+        if let liveItem {
+            // Credit is still listed as available — only replay if auto-use is
+            // still authorized and the credit still meets expiry & usage rules.
+            let authGeneration = codexAutoResetAuthGeneration
+            let leadTime = settings.codexAutoResetLeadTime.seconds
+            let stillAuthorized = settings.codexAutoUseExpiringReset
+                && settings.enabledProviders.contains(.codex)
+                && (liveItem.expiry.map { $0 > now && $0.timeIntervalSince(now) <= leadTime + CodexAutoResetPolicy.timerJitterTolerance } ?? false)
+                && CodexAutoResetPolicy.meetsUsageThreshold(
+                    metrics: freshSnapshot.metrics,
+                    minUsagePercent: settings.codexAutoResetMinUsage.rawValue
+                )
+            guard stillAuthorized else {
+                await CodexResetClaimService.shared.clearPendingClaim(redeemRequestID: pending.redeemRequestID)
+                codexPendingReconciliation = nil
+                codexAutoResetStates[pending.creditID] = .terminal
+                codexAutoResetNotice = CodexAutoResetNotice(
+                    kind: .failed,
+                    message: "Auto-use outcome uncertain after network error — check reset credits.",
+                    timestamp: now
+                )
+                return
+            }
+
+            outcome = await CodexResetClaimService.shared.reconcilePendingClaim(
+                redeemRequestID: pending.redeemRequestID
+            ) { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    return self.codexAutoResetAuthGeneration == authGeneration
+                        && self.settings.codexAutoUseExpiringReset
+                        && self.settings.enabledProviders.contains(.codex)
+                }
+            }
+        } else {
+            // Credit is confirmed absent from available inventory — replaying
+            // the original idempotency key can only confirm `already_redeemed`
+            // or `no_credit`, never spend a fresh credit.
+            outcome = await CodexResetClaimService.shared.reconcilePendingClaim(
+                redeemRequestID: pending.redeemRequestID,
+                authorizeBeforePost: nil
+            )
+        }
+
+        let finishedAt = Date()
+        switch outcome {
+        case .success:
+            codexPendingReconciliation = nil
+            codexAutoResetStates[pending.creditID] = .terminal
+            codexAutoResetNotice = CodexAutoResetNotice(
+                kind: .claimed,
+                message: "Auto-used expiring reset credit.",
+                timestamp: finishedAt
+            )
+            logger.info("codex auto-reset reconciled as claimed for \(pending.creditID, privacy: .public)")
+            await refreshCodexSnapshot()
+
+        case .nothingToReset:
+            codexPendingReconciliation = nil
+            codexAutoResetStates[pending.creditID] = .terminal
+            codexAutoResetNotice = CodexAutoResetNotice(
+                kind: .skipped,
+                message: "Skipped expiring reset — nothing to reset.",
+                timestamp: finishedAt
+            )
+            await refreshCodexSnapshot()
+
+        case .noCredit:
+            codexPendingReconciliation = nil
+            codexAutoResetStates[pending.creditID] = .terminal
+            logger.info("codex auto-reset reconciled as noCredit for \(pending.creditID, privacy: .public)")
+            await refreshCodexSnapshot()
+
+        case .cancelled:
+            await CodexResetClaimService.shared.clearPendingClaim(redeemRequestID: pending.redeemRequestID)
+            codexPendingReconciliation = nil
+            codexAutoResetStates[pending.creditID] = .terminal
+            codexAutoResetNotice = CodexAutoResetNotice(
+                kind: .failed,
+                message: "Auto-use outcome uncertain after network error — check reset credits.",
+                timestamp: finishedAt
+            )
+
+        case .authExpired:
+            codexPendingReconciliation = nil
+            codexAutoResetStates[pending.creditID] = .terminal
+            codexAutoResetNotice = CodexAutoResetNotice(
+                kind: .failed,
+                message: "Auto-use outcome uncertain — Codex sign-in expired.",
+                timestamp: finishedAt
+            )
+
+        case .failed(let message):
+            await scheduleOrAbandonReconciliation(pending, now: finishedAt, reason: message)
+        }
+    }
+
+    private func scheduleOrAbandonReconciliation(
+        _ pending: CodexPendingReconciliation,
+        now: Date,
+        reason: String
+    ) async {
+        let nextAttempts = pending.attempts + 1
+        if nextAttempts < CodexAutoResetPolicy.maxRetryAttempts {
+            codexPendingReconciliation = CodexPendingReconciliation(
+                creditID: pending.creditID,
+                expiry: pending.expiry,
+                redeemRequestID: pending.redeemRequestID,
+                attempts: nextAttempts,
+                retryAt: now.addingTimeInterval(CodexAutoResetPolicy.retryDelay)
+            )
+            logger.error("codex auto-reset reconciliation attempt \(nextAttempts) failed: \(reason, privacy: .public); retrying")
+        } else {
+            await CodexResetClaimService.shared.clearPendingClaim(redeemRequestID: pending.redeemRequestID)
+            codexPendingReconciliation = nil
+            codexAutoResetStates[pending.creditID] = .terminal
+            codexAutoResetNotice = CodexAutoResetNotice(
+                kind: .failed,
+                message: "Auto-use outcome uncertain after network error — check reset credits.",
+                timestamp: now
+            )
+            logger.error("codex auto-reset reconciliation gave up after \(nextAttempts) attempts: \(reason, privacy: .public)")
+        }
     }
 
     // MARK: - Menu bar state

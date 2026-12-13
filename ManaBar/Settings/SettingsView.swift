@@ -95,6 +95,27 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("Codex") {
+                    Toggle("Auto-use expiring reset credits", isOn: codexAutoUseBinding)
+                    Picker("Trigger window", selection: codexAutoResetLeadTimeBinding) {
+                        ForEach(AppSettings.CodexAutoResetLeadTime.allCases) { lead in
+                            Text(lead.label).tag(lead)
+                        }
+                    }
+                    .disabled(!settings.codexAutoUseExpiringReset)
+                    Picker("Minimum usage", selection: codexAutoResetMinUsageBinding) {
+                        ForEach(AppSettings.CodexAutoResetMinUsage.allCases) { threshold in
+                            Text(threshold.label).tag(threshold)
+                        }
+                    }
+                    .disabled(!settings.codexAutoUseExpiringReset)
+                    Text("Checks fresh Codex usage right before a reset credit expires and "
+                         + "spends only that expiring credit when usage meets the threshold. "
+                         + "Skips automatically if nothing needs resetting.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("DeepSeek") {
                     SecureField("API key", text: $deepseekAPIKey)
                         .textFieldStyle(.roundedBorder)
@@ -232,6 +253,9 @@ struct SettingsView: View {
             set: { enabled in
                 if enabled { settings.enabledProviders.insert(provider) }
                 else { settings.enabledProviders.remove(provider) }
+                if provider == .codex {
+                    appState.codexAutoResetSettingsChanged()
+                }
             })
     }
 
@@ -304,5 +328,32 @@ struct SettingsView: View {
         Binding(
             get: { settings.antigravityMenuBarGroup },
             set: { settings.antigravityMenuBarGroup = $0 })
+    }
+
+    private var codexAutoUseBinding: Binding<Bool> {
+        Binding(
+            get: { settings.codexAutoUseExpiringReset },
+            set: {
+                settings.codexAutoUseExpiringReset = $0
+                appState.codexAutoResetSettingsChanged()
+            })
+    }
+
+    private var codexAutoResetLeadTimeBinding: Binding<AppSettings.CodexAutoResetLeadTime> {
+        Binding(
+            get: { settings.codexAutoResetLeadTime },
+            set: {
+                settings.codexAutoResetLeadTime = $0
+                appState.codexAutoResetSettingsChanged()
+            })
+    }
+
+    private var codexAutoResetMinUsageBinding: Binding<AppSettings.CodexAutoResetMinUsage> {
+        Binding(
+            get: { settings.codexAutoResetMinUsage },
+            set: {
+                settings.codexAutoResetMinUsage = $0
+                appState.codexAutoResetSettingsChanged()
+            })
     }
 }

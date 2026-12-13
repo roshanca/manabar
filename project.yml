@@ -27,3 +27,22 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_REQUIRED: YES
         ENABLE_HARDENED_RUNTIME: NO
+    scheme:
+      testTargets:
+        - ManaBarTests
+
+  ManaBarTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: ManaBarTests
+    dependencies:
+      - target: ManaBar
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_REQUIRED: YES

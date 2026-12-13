@@ -123,6 +123,13 @@ struct WalletBalance: Sendable, Identifiable {
 /// (Codex rate-limit reset credits today). Attached to the snapshot so the
 /// popover row stays data-driven; nil when there's nothing to show.
 struct ResetCredits: Sendable {
+    /// One spendable credit from the detail endpoint, carrying its server ID
+    /// so auto-use can target only the expiring credit and never spend another.
+    struct Item: Sendable, Equatable, Identifiable {
+        let id: String
+        let expiry: Date?
+    }
+
     /// Credits the account holds (the API's `available_count`).
     var count: Int
     /// `applicable_available_count` — the subset the server thinks would take
@@ -132,6 +139,12 @@ struct ResetCredits: Sendable {
     /// Expiries of the available credits, earliest first. May be empty when
     /// the detail endpoint fails — the row then shows just the count.
     var expiries: [Date]
+    /// Available credits with server IDs, earliest expiry first (undated last).
+    var items: [Item] = []
+    /// Whether the credit detail endpoint succeeded for this snapshot. `false`
+    /// means `items`/`expiries` are unavailable (partial failure), distinct
+    /// from a confirmed empty inventory.
+    var detailsLoaded: Bool = true
 }
 
 struct ProviderSnapshot: Sendable {
@@ -141,6 +154,11 @@ struct ProviderSnapshot: Sendable {
     var extras: [ExtraInfo]
     let fetchedAt: Date
     var resets: ResetCredits? = nil
+    /// Whether `resets` reflects a confirmed reset-credit inventory from the
+    /// server (either explicit `available_count == 0`, or `available_count > 0`
+    /// with a complete detail list). `false` when inventory fields were omitted
+    /// or the detail endpoint failed/returned incomplete data.
+    var resetInventoryConfirmed: Bool = false
     /// Per-currency wallet balances (DeepSeek). Empty for quota providers;
     /// when non-empty the popover renders the wallet block instead of rows.
     var balances: [WalletBalance] = []

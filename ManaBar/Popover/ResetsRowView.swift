@@ -11,21 +11,20 @@ struct ResetsRowView: View {
     let resets: ResetCredits
     @Environment(AppState.self) private var appState
 
-    /// The row's step in the use flow. `.result` keeps the outcome visible;
-    /// `retryable` marks transport failures where Try again replays the same
-    /// idempotency key.
+    /// The row's step in the use flow. `.confirm` mints a fresh idempotency
+    /// key bound to the displayed credit ID so dismissing or collapsing a
+    /// failed claim can never carry its key into a later confirmation. Only
+    /// `.result`'s Try again button replays the same `(creditID, requestID)`
+    /// pair after a transport failure.
     private enum Phase: Equatable {
         case list
-        case confirm
+        case confirm(creditID: String?, requestID: String)
         case claiming
-        case result(message: String, retryable: Bool, isError: Bool)
+        case result(message: String, retryCreditID: String?, retryRequestID: String?, retryable: Bool, isError: Bool)
     }
 
     @State private var expanded = false
     @State private var phase: Phase = .list
-    /// Minted once per view; a fresh key replaces it after every definitive
-    /// outcome, so only a transport-failure retry replays the same pair.
-    @State private var requestID = UUID().uuidString
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -33,12 +32,27 @@ struct ResetsRowView: View {
             if expanded {
                 switch phase {
                 case .list: list
-                case .confirm: confirm
+                case .confirm(let creditID, let requestID):
+                    confirm(creditID: creditID, requestID: requestID)
                 case .claiming: claiming
-                case .result(let message, let retryable, let isError):
-                    result(message, retryable: retryable, isError: isError)
+                case .result(let message, let retryCreditID, let retryRequestID, let retryable, let isError):
+                    result(message,
+                           retryCreditID: retryCreditID,
+                           retryRequestID: retryRequestID,
+                           retryable: retryable,
+                           isError: isError)
                 }
             }
+        }
+        .onChange(of: resets.items) { _, newItems in
+            guard case .confirm(let creditID, _) = phase else { return }
+            if let creditID, resets.detailsLoaded, !newItems.contains(where: { $0.id == creditID }) {
+                phase = .list
+            }
+        }
+        .onChange(of: appState.isAutoClaimingCodexReset) { _, isAutoClaiming in
+            guard isAutoClaiming, case .confirm = phase else { return }
+            phase = .list
         }
     }
 
@@ -48,13 +62,21 @@ struct ResetsRowView: View {
         Button {
             withAnimation(.easeInOut(duration: 0.15)) {
                 expanded.toggle()
-                if !expanded { phase = .list }
+                if !expanded { dismissToList() }
             }
         } label: {
             HStack {
                 Text("Limit resets")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if appState.settings.codexAutoUseExpiringReset {
+                    Text("Auto")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.blue.opacity(0.15), in: .capsule)
+                        .foregroundStyle(.blue)
+                }
                 Spacer()
                 Text("\(resets.count) available")
                     .font(.caption.monospacedDigit())
@@ -74,26 +96,47 @@ struct ResetsRowView: View {
     private var list: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             VStack(alignment: .leading, spacing: 4) {
-                if resets.expiries.isEmpty {
+                if resets.detailsLoaded && !resets.items.isEmpty {
+                    ForEach(Array(resets.items.enumerated()), id: \.element.id) { index, item in
+                        entry(dot: severityColor(item.expiry, now: context.date),
+                              label: item.expiry.map(expiryLabel) ?? "No expiry",
+                              detail: item.expiry.map { countdown($0, now: context.date) } ?? "",
+                              showUse: index == 0,
+                              creditID: item.id)
+                    }
+                } else if !resets.expiries.isEmpty {
+                    // Partial detail list (e.g. missing or duplicate credit IDs):
+                    // show expiries read-only without binding Use to a mismatched ID.
+                    ForEach(Array(resets.expiries.enumerated()), id: \.offset) { _, expiry in
+                        entry(dot: severityColor(expiry, now: context.date),
+                              label: expiryLabel(expiry),
+                              detail: countdown(expiry, now: context.date),
+                              showUse: false,
+                              creditID: nil)
+                    }
+                    Text("Refresh to use — credit IDs incomplete.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
                     // The detail list is best-effort; the claim re-fetches it,
                     // so Use still works when expiries never arrived.
                     entry(dot: severityColor(nil, now: context.date),
                           label: "Earliest credit",
                           detail: "expiry unknown",
-                          showUse: true)
-                } else {
-                    ForEach(Array(resets.expiries.enumerated()), id: \.offset) { index, expiry in
-                        entry(dot: severityColor(expiry, now: context.date),
-                              label: expiryLabel(expiry),
-                              detail: countdown(expiry, now: context.date),
-                              showUse: index == 0)
-                    }
+                          showUse: true,
+                          creditID: nil)
+                }
+                if appState.settings.codexAutoUseExpiringReset {
+                    Text("Auto-use: \(appState.settings.codexAutoResetLeadTime.shortLabel) before expiry · \(appState.settings.codexAutoResetMinUsage.shortLabel) used")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
                 }
             }
         }
     }
 
-    private func entry(dot: Color, label: String, detail: String, showUse: Bool) -> some View {
+    private func entry(dot: Color, label: String, detail: String, showUse: Bool, creditID: String?) -> some View {
         HStack(spacing: 6) {
             Circle()
                 .fill(dot)
@@ -105,8 +148,20 @@ struct ResetsRowView: View {
             // Use stays on the earliest even when `applicable_available_count`
             // is 0 — the consume answer's nothing_to_reset is authoritative.
             if showUse {
-                Button("Use") { phase = .confirm }
+                if appState.isAutoClaimingCodexReset {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Auto-using…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button("Use") {
+                        phase = .confirm(creditID: creditID, requestID: UUID().uuidString)
+                    }
                     .controlSize(.mini)
+                }
             } else {
                 Text(detail)
                     .font(.caption.monospacedDigit())
@@ -117,7 +172,7 @@ struct ResetsRowView: View {
 
     // MARK: - Confirm / claim / result
 
-    private var confirm: some View {
+    private func confirm(creditID: String?, requestID: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Use a limit reset?")
                 .font(.caption.weight(.semibold))
@@ -132,7 +187,7 @@ struct ResetsRowView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
-                Button("Use reset") { claim() }
+                Button("Use reset") { claim(creditID: creditID, requestID: requestID) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 Button("Cancel") { phase = .list }
@@ -155,44 +210,58 @@ struct ResetsRowView: View {
         .padding(.vertical, 2)
     }
 
-    private func result(_ message: String, retryable: Bool, isError: Bool) -> some View {
+    private func result(
+        _ message: String,
+        retryCreditID: String?,
+        retryRequestID: String?,
+        retryable: Bool,
+        isError: Bool
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(message)
                 .font(.caption)
                 .foregroundStyle(isError ? .red : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                if retryable {
-                    Button("Try again") { claim() }
-                        .controlSize(.small)
+                if retryable, let retryRequestID {
+                    Button("Try again") {
+                        claim(creditID: retryCreditID, requestID: retryRequestID)
+                    }
+                    .controlSize(.small)
                 }
-                Button("Dismiss") { phase = .list }
+                Button("Dismiss") { dismissToList() }
                     .controlSize(.small)
             }
         }
     }
 
-    private func claim() {
+    private func dismissToList() {
+        if case .result(_, _, let abandonedRequestID?, _, _) = phase {
+            Task {
+                await CodexResetClaimService.shared.clearPendingClaim(redeemRequestID: abandonedRequestID)
+            }
+        }
+        phase = .list
+    }
+
+    private func claim(creditID: String?, requestID: String) {
         phase = .claiming
-        let key = requestID
         Task {
-            let outcome = await appState.claimCodexReset(redeemRequestID: key)
+            let outcome = await appState.claimCodexReset(creditID: creditID, redeemRequestID: requestID)
             switch outcome {
             case .success:
-                phase = .result(message: "Reset claimed — limits refreshing.", retryable: false, isError: false)
+                phase = .result(message: "Reset claimed — limits refreshing.", retryCreditID: nil, retryRequestID: nil, retryable: false, isError: false)
             case .nothingToReset:
-                phase = .result(message: "Nothing to reset yet — the current limits are still running.", retryable: false, isError: false)
+                phase = .result(message: "Nothing to reset yet — the current limits are still running.", retryCreditID: nil, retryRequestID: nil, retryable: false, isError: false)
             case .noCredit:
-                phase = .result(message: "That reset is no longer available.", retryable: false, isError: true)
+                phase = .result(message: "That reset is no longer available.", retryCreditID: nil, retryRequestID: nil, retryable: false, isError: true)
             case .authExpired:
-                phase = .result(message: "Codex sign-in expired — re-run codex login.", retryable: false, isError: true)
+                phase = .result(message: "Codex sign-in expired — re-run codex login.", retryCreditID: nil, retryRequestID: nil, retryable: false, isError: true)
+            case .cancelled:
+                phase = .list
             case .failed(let message):
-                phase = .result(message: message, retryable: true, isError: true)
+                phase = .result(message: message, retryCreditID: creditID, retryRequestID: requestID, retryable: true, isError: true)
             }
-            // A definitive outcome spends the key; only a lost-answer retry
-            // (Try again above) replays it.
-            if case .failed = outcome { return }
-            requestID = UUID().uuidString
         }
     }
 

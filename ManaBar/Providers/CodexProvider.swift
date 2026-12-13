@@ -99,20 +99,75 @@ struct CodexProvider: UsageProvider {
                 value: String(format: "%.0f (≈$%.2f)", whole, whole * 0.04)))
         }
         var resets: ResetCredits?
+        var resetInventoryConfirmed = false
         if let banked = response.rateLimitResetCredits,
-           let available = banked.availableCount, available > 0 {
-            // Best-effort like the old extra row: the count still shows when
-            // the detail endpoint fails.
-            let expiries = (try? await CodexResetClaimService.creditExpiries(tokens: tokens)) ?? []
-            resets = ResetCredits(count: available,
-                                  usableNow: banked.applicableAvailableCount,
-                                  expiries: expiries)
+           let available = banked.availableCount {
+            if available == 0 {
+                // Server explicitly reported zero available credits.
+                resetInventoryConfirmed = true
+            } else if available > 0 {
+                // Best-effort for display, but preserve `detailsLoaded` and
+                // `resetInventoryConfirmed` so callers never mistake missing,
+                // duplicate, or incomplete credit details for confirmed absence.
+                do {
+                    let credits = try await CodexResetClaimService.availableCredits(tokens: tokens)
+                    let built = Self.buildResetInventory(
+                        available: available,
+                        usableNow: banked.applicableAvailableCount,
+                        credits: credits
+                    )
+                    resets = built.resets
+                    resetInventoryConfirmed = built.confirmed
+                } catch {
+                    resets = ResetCredits(count: available,
+                                          usableNow: banked.applicableAvailableCount,
+                                          expiries: [],
+                                          items: [],
+                                          detailsLoaded: false)
+                }
+            }
         }
 
         return ProviderSnapshot(
             providerID: id,
             planName: Self.planName(response.planType),
-            metrics: metrics, extras: extras, fetchedAt: Date(), resets: resets)
+            metrics: metrics, extras: extras, fetchedAt: Date(),
+            resets: resets, resetInventoryConfirmed: resetInventoryConfirmed)
+    }
+
+    /// Builds `ResetCredits` and determines whether the detail response forms a
+    /// complete, confirmed inventory. Requires every returned available credit
+    /// to carry a distinct non-empty ID and at least `available` distinct IDs;
+    /// otherwise `confirmed` and `detailsLoaded` stay `false` and `items` is
+    /// left empty so no partial ID list can bind to the wrong displayed credit.
+    static func buildResetInventory(
+        available: Int,
+        usableNow: Int?,
+        credits: [CodexResetClaimService.Credit]
+    ) -> (resets: ResetCredits, confirmed: Bool) {
+        let expiries = credits.compactMap(\.expiry)
+        let nonEmptyIDs = credits.compactMap { credit -> String? in
+            guard let id = credit.id, !id.isEmpty else { return nil }
+            return id
+        }
+        let distinctIDs = Set(nonEmptyIDs)
+        let complete = credits.count == nonEmptyIDs.count
+            && distinctIDs.count == nonEmptyIDs.count
+            && distinctIDs.count >= available
+        let items: [ResetCredits.Item] = complete
+            ? credits.compactMap { credit in
+                guard let id = credit.id, !id.isEmpty else { return nil }
+                return ResetCredits.Item(id: id, expiry: credit.expiry)
+            }
+            : []
+        let resets = ResetCredits(
+            count: available,
+            usableNow: usableNow,
+            expiries: expiries,
+            items: items,
+            detailsLoaded: complete
+        )
+        return (resets, complete)
     }
 
     private func authorizedRequest(url: URL, tokens: CodexCredentialStore.Tokens) -> URLRequest {

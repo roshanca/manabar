@@ -106,6 +106,60 @@ final class AppSettings {
         }
     }
 
+    /// How far ahead of a Codex reset credit's expiry ManaBar checks usage
+    /// and automatically spends the expiring credit.
+    enum CodexAutoResetLeadTime: Int, CaseIterable, Identifiable, Sendable {
+        case twoMinutes = 120
+        case threeMinutes = 180
+        case fiveMinutes = 300
+        case tenMinutes = 600
+
+        var id: Int { rawValue }
+        var seconds: TimeInterval { TimeInterval(rawValue) }
+
+        var label: String {
+            switch self {
+            case .twoMinutes: "2 minutes before"
+            case .threeMinutes: "3 minutes before"
+            case .fiveMinutes: "5 minutes before"
+            case .tenMinutes: "10 minutes before"
+            }
+        }
+
+        var shortLabel: String {
+            "\(rawValue / 60)m"
+        }
+    }
+
+    /// Minimum peak window usage required before auto-using an expiring Codex
+    /// reset credit.
+    enum CodexAutoResetMinUsage: Int, CaseIterable, Identifiable, Sendable {
+        case any = 0
+        case tenPercent = 10
+        case twentyFivePercent = 25
+        case fiftyPercent = 50
+
+        var id: Int { rawValue }
+
+        var label: String {
+            switch self {
+            case .any: "Any usage (> 0%)"
+            case .tenPercent: "≥ 10% used"
+            case .twentyFivePercent: "≥ 25% used"
+            case .fiftyPercent: "≥ 50% used"
+            }
+        }
+
+        var shortLabel: String {
+            switch self {
+            case .any: "> 0%"
+            case .tenPercent: "≥ 10%"
+            case .twentyFivePercent: "≥ 25%"
+            case .fiftyPercent: "≥ 50%"
+            }
+        }
+    }
+
     private let defaults = UserDefaults.standard
 
     var enabledProviders: Set<ProviderID> {
@@ -161,6 +215,16 @@ final class AppSettings {
     var antigravityProxyURL: String {
         didSet { defaults.set(antigravityProxyURL, forKey: "antigravityProxyURL") }
     }
+    /// Automatically evaluate and spend an expiring Codex reset credit shortly before expiry.
+    var codexAutoUseExpiringReset: Bool {
+        didSet { defaults.set(codexAutoUseExpiringReset, forKey: "codexAutoUseExpiringReset") }
+    }
+    var codexAutoResetLeadTime: CodexAutoResetLeadTime {
+        didSet { defaults.set(codexAutoResetLeadTime.rawValue, forKey: "codexAutoResetLeadTime") }
+    }
+    var codexAutoResetMinUsage: CodexAutoResetMinUsage {
+        didSet { defaults.set(codexAutoResetMinUsage.rawValue, forKey: "codexAutoResetMinUsage") }
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -208,6 +272,20 @@ final class AppSettings {
             .flatMap(AntigravityMenuBarGroup.init(rawValue:)) ?? .mostUsed
         antigravityCLIPath = defaults.string(forKey: "antigravityCLIPath") ?? ""
         antigravityProxyURL = defaults.string(forKey: "antigravityProxyURL") ?? ""
+        codexAutoUseExpiringReset = defaults.bool(forKey: "codexAutoUseExpiringReset")
+        if let rawLead = defaults.object(forKey: "codexAutoResetLeadTime") as? Int,
+           let lead = CodexAutoResetLeadTime(rawValue: rawLead) {
+            codexAutoResetLeadTime = lead
+        } else {
+            codexAutoResetLeadTime = .threeMinutes
+        }
+        if let rawMinUsage = defaults.object(forKey: "codexAutoResetMinUsage") as? Int,
+           let minUsage = CodexAutoResetMinUsage(rawValue: rawMinUsage) {
+            codexAutoResetMinUsage = minUsage
+        } else {
+            // NB: 0 means .any — never read via defaults.integer(forKey:).
+            codexAutoResetMinUsage = .any
+        }
     }
 
     /// Unknown or missing persisted values fall back per provider to

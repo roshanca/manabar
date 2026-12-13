@@ -1,10 +1,13 @@
-.PHONY: gen build install run clean
+.PHONY: gen build test install run clean
 
 gen:
 	xcodegen
 
 build: gen
 	xcodebuild -project ManaBar.xcodeproj -scheme ManaBar -configuration Debug build
+
+test: gen
+	xcodebuild -project ManaBar.xcodeproj -scheme ManaBar -configuration Debug test
 
 install: build
 	-pkill -x ManaBar

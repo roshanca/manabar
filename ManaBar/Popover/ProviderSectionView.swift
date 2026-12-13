@@ -134,6 +134,9 @@ struct ProviderSectionView: View {
                     ResetsRowView(resets: resets)
                         .padding(.top, 2)
                 }
+                if providerID == .codex, let notice = appState.codexAutoResetNotice {
+                    codexAutoResetNoticeView(notice)
+                }
             } else if let failure {
                 Text(failure)
                     .font(.callout)
@@ -146,6 +149,46 @@ struct ProviderSectionView: View {
             }
         }
         .opacity(stale && snapshot != nil ? 0.65 : 1)
+    }
+
+    private func codexAutoResetNoticeView(_ notice: CodexAutoResetNotice) -> some View {
+        let iconName: String
+        let iconColor: Color
+        switch notice.kind {
+        case .claimed:
+            iconName = "checkmark.circle.fill"
+            iconColor = .green
+        case .skipped:
+            iconName = "info.circle"
+            iconColor = .secondary
+        case .failed:
+            iconName = "exclamationmark.triangle.fill"
+            iconColor = .orange
+        }
+
+        let time = notice.timestamp.formatted(date: .omitted, time: .shortened)
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: iconName)
+                .font(.caption2)
+                .foregroundStyle(iconColor)
+            Text("\(notice.message) (\(time))")
+                .font(.caption2)
+                .foregroundStyle(notice.kind == .failed ? .orange : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                appState.dismissCodexAutoResetNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 6))
     }
 }
 
